@@ -15,42 +15,53 @@
     utils.lib.eachDefaultSystem (
       system:
       let
+        pkgs = import nixpkgs { inherit system; };
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         naersk-lib = pkgs.callPackage naersk { };
-        rust_overlay = import (
-          builtins.fetchTarball {
-            url = "https://github.com/oxalica/rust-overlay/archive/master.tar.gz";
-            sha256 = "0yml2nxjrldj11zp8ca8rmcq9qwc37j9ap0nkjqj6qykkbwxspzc";
-          }
-        );
-        pkgs = import <nixpkgs> { overlays = [ rust_overlay ]; };
-        rustVersion = "1.91.0";
-        rust = pkgs.rust-bin.stable.${rustVersion}.default.override {
-          extensions = [
-            "rust-src" # for rust-analyzer
-            "rust-analyzer"
-            "rustc"
-            "cargo"
-          ];
-        };
       in
       {
-        defaultPackage = naersk-lib.buildPackage {
+        packages.default = naersk-lib.buildPackage {
           pname = cargoToml.package.name;
           version = cargoToml.package.version;
-          edition = cargoToml.package.edition;
           src = ./.;
+          cargoBuildOptions = x: x ++ [ "--features" "tpm" ];
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+          ];
+          buildInputs = with pkgs; [
+            tpm2-tss
+            xorg.libxcb
+          ];
         };
-        devShell =
-          with pkgs;
-          mkShell {
-            buildInputs = [
-              rust
-              pre-commit
-              rustPackages.clippy
-            ];
-            RUST_SRC_PATH = rustPlatform.rustLibSrc;
-          };
+
+        packages.no-tpm = naersk-lib.buildPackage {
+          pname = cargoToml.package.name;
+          version = cargoToml.package.version;
+          src = ./.;
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+          ];
+          buildInputs = with pkgs; [
+            xorg.libxcb
+          ];
+        };
+
+        devShells.default = pkgs.mkShell {
+          buildInputs = with pkgs; [
+            cargo
+            rustc
+            rust-analyzer
+            clippy
+            rustfmt
+            pre-commit
+            pkg-config
+            tpm2-tss
+            tpm2-tools
+            xorg.libxcb
+          ];
+          RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
+          PKG_CONFIG_PATH = "${pkgs.tpm2-tss}/lib/pkgconfig";
+        };
       }
     );
 }
