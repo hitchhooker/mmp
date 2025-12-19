@@ -46,14 +46,16 @@ mod tpm_impl {
     use std::str::FromStr;
     use tss_esapi::{
         attributes::ObjectAttributesBuilder,
+        handles::KeyHandle,
         interface_types::{
             algorithm::{HashingAlgorithm, PublicAlgorithm, SymmetricMode},
             key_bits::AesKeyBits,
             resource_handles::Hierarchy,
+            session_handles::AuthSession,
         },
         structures::{
-            CreatePrimaryKeyResult, Digest, Public, PublicBuilder,
-            PublicKeyedHashParameters, SensitiveData, SymmetricCipherParameters,
+            Digest, Public, PublicBuilder, PublicKeyedHashParameters,
+            SensitiveData, SymmetricCipherParameters,
         },
         tcti_ldr::{DeviceConfig, TctiNameConf},
         Context,
@@ -61,17 +63,27 @@ mod tpm_impl {
 
     fn create_context() -> Result<Context, TpmError> {
         let tcti = if Path::new("/dev/tpmrm0").exists() {
-            TctiNameConf::Device(DeviceConfig::from_str("/dev/tpmrm0")
-                .map_err(|e| TpmError::SealFailed(format!("device config: {}", e)))?)
+            TctiNameConf::Device(
+                DeviceConfig::from_str("/dev/tpmrm0")
+                    .map_err(|e| TpmError::SealFailed(format!("device config: {}", e)))?,
+            )
         } else {
-            TctiNameConf::Device(DeviceConfig::from_str("/dev/tpm0")
-                .map_err(|e| TpmError::SealFailed(format!("device config: {}", e)))?)
+            TctiNameConf::Device(
+                DeviceConfig::from_str("/dev/tpm0")
+                    .map_err(|e| TpmError::SealFailed(format!("device config: {}", e)))?,
+            )
         };
 
-        Context::new(tcti).map_err(|e| TpmError::SealFailed(format!("context creation: {}", e)))
+        let mut ctx =
+            Context::new(tcti).map_err(|e| TpmError::SealFailed(format!("context: {}", e)))?;
+
+        // Set up password session for authorization
+        ctx.set_sessions((Some(AuthSession::Password), None, None));
+
+        Ok(ctx)
     }
 
-    fn create_primary_key(ctx: &mut Context) -> Result<CreatePrimaryKeyResult, TpmError> {
+    fn create_primary_key(ctx: &mut Context) -> Result<KeyHandle, TpmError> {
         let object_attributes = ObjectAttributesBuilder::new()
             .with_fixed_tpm(true)
             .with_fixed_parent(true)
@@ -96,19 +108,22 @@ mod tpm_impl {
             .with_symmetric_cipher_parameters(sym_params)
             .with_symmetric_cipher_unique_identifier(Digest::default())
             .build()
-            .map_err(|e| TpmError::SealFailed(format!("public key: {}", e)))?;
+            .map_err(|e| TpmError::SealFailed(format!("public: {}", e)))?;
 
-        ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
-            .map_err(|e| TpmError::SealFailed(format!("create primary: {}", e)))
+        let result = ctx
+            .create_primary(Hierarchy::Owner, public, None, None, None, None)
+            .map_err(|e| TpmError::SealFailed(format!("create primary: {}", e)))?;
+
+        Ok(result.key_handle)
     }
 
-    /// Seal data to TPM, binding to current PCR state
+    /// Seal data to TPM
     pub fn seal(data: &[u8]) -> Result<Vec<u8>, TpmError> {
         let mut ctx = create_context()?;
-        let primary = create_primary_key(&mut ctx)?;
+        let primary_handle = create_primary_key(&mut ctx)?;
 
         let sensitive_data = SensitiveData::try_from(data.to_vec())
-            .map_err(|_| TpmError::SealFailed("data too large for TPM".into()))?;
+            .map_err(|_| TpmError::SealFailed("data too large".into()))?;
 
         let sealed_attributes = ObjectAttributesBuilder::new()
             .with_fixed_tpm(true)
@@ -129,20 +144,14 @@ mod tpm_impl {
             .map_err(|e| TpmError::SealFailed(format!("sealed public: {}", e)))?;
 
         let result = ctx
-            .create(
-                primary.key_handle,
-                sealed_public,
-                None,
-                Some(sensitive_data),
-                None,
-                None,
-            )
-            .map_err(|e| TpmError::SealFailed(format!("create sealed: {}", e)))?;
+            .create(primary_handle, sealed_public, None, Some(sensitive_data), None, None)
+            .map_err(|e| TpmError::SealFailed(format!("create: {}", e)))?;
 
-        // Serialize: length-prefixed private + public
         let private_bytes: Vec<u8> = result.out_private.value().to_vec();
-        let public_buffer: tss_esapi::structures::PublicBuffer = result.out_public.try_into()
-            .map_err(|e: tss_esapi::Error| TpmError::SealFailed(format!("serialize public: {}", e)))?;
+        let public_buffer: tss_esapi::structures::PublicBuffer = result
+            .out_public
+            .try_into()
+            .map_err(|e: tss_esapi::Error| TpmError::SealFailed(format!("public: {}", e)))?;
         let public_bytes: Vec<u8> = public_buffer.value().to_vec();
 
         let mut sealed = Vec::with_capacity(4 + private_bytes.len() + public_bytes.len());
@@ -150,7 +159,7 @@ mod tpm_impl {
         sealed.extend_from_slice(&private_bytes);
         sealed.extend_from_slice(&public_bytes);
 
-        ctx.flush_context(primary.key_handle.into()).ok();
+        ctx.flush_context(primary_handle.into()).ok();
 
         Ok(sealed)
     }
@@ -158,30 +167,30 @@ mod tpm_impl {
     /// Unseal data from TPM
     pub fn unseal(sealed_blob: &[u8]) -> Result<SecretBytes, TpmError> {
         if sealed_blob.len() < 4 {
-            return Err(TpmError::UnsealFailed("invalid sealed blob".into()));
+            return Err(TpmError::UnsealFailed("invalid blob".into()));
         }
 
         let mut ctx = create_context()?;
-        let primary = create_primary_key(&mut ctx)?;
+        let primary_handle = create_primary_key(&mut ctx)?;
 
         let private_len = u32::from_le_bytes(sealed_blob[..4].try_into().unwrap()) as usize;
         if sealed_blob.len() < 4 + private_len {
-            return Err(TpmError::UnsealFailed("truncated sealed blob".into()));
+            return Err(TpmError::UnsealFailed("truncated blob".into()));
         }
 
         let private_bytes = &sealed_blob[4..4 + private_len];
         let public_bytes = &sealed_blob[4 + private_len..];
 
         let private = tss_esapi::structures::Private::try_from(private_bytes.to_vec())
-            .map_err(|e| TpmError::UnsealFailed(format!("deserialize private: {:?}", e)))?;
+            .map_err(|e| TpmError::UnsealFailed(format!("private: {:?}", e)))?;
 
         let public_buffer = tss_esapi::structures::PublicBuffer::try_from(public_bytes.to_vec())
-            .map_err(|e| TpmError::UnsealFailed(format!("deserialize public buffer: {:?}", e)))?;
+            .map_err(|e| TpmError::UnsealFailed(format!("public buffer: {:?}", e)))?;
         let public = Public::try_from(public_buffer)
-            .map_err(|e| TpmError::UnsealFailed(format!("deserialize public: {:?}", e)))?;
+            .map_err(|e| TpmError::UnsealFailed(format!("public: {:?}", e)))?;
 
         let key_handle = ctx
-            .load(primary.key_handle, private, public)
+            .load(primary_handle, private, public)
             .map_err(|e| TpmError::UnsealFailed(format!("load: {}", e)))?;
 
         let unsealed = ctx
@@ -189,7 +198,7 @@ mod tpm_impl {
             .map_err(|e| TpmError::UnsealFailed(format!("unseal: {}", e)))?;
 
         ctx.flush_context(key_handle.into()).ok();
-        ctx.flush_context(primary.key_handle.into()).ok();
+        ctx.flush_context(primary_handle.into()).ok();
 
         Ok(SecretBox::new(Box::new(unsealed.to_vec())))
     }
