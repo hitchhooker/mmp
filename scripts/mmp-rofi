@@ -1,0 +1,90 @@
+#!/bin/bash
+# mmp-rofi - rofi interface for mmp password manager
+
+set -euo pipefail
+
+MMP="${MMP:-mmp}"
+ROFI="${ROFI:-rofi}"
+CLEAR_AFTER="${MMP_CLEAR_AFTER:-45}"
+
+usage() {
+    echo "usage: mmp-rofi [--type]"
+    echo ""
+    echo "options:"
+    echo "  --type    type password instead of copying to clipboard"
+    echo ""
+    echo "environment:"
+    echo "  MMP_CLEAR_AFTER  seconds before clearing clipboard (default: 45)"
+    exit 1
+}
+
+notify() {
+    command -v notify-send &>/dev/null && notify-send -t 2000 "mmp" "$1" || echo "$1"
+}
+
+notify_error() {
+    command -v notify-send &>/dev/null && notify-send -u critical "mmp" "$1" || echo "error: $1" >&2
+}
+
+get_password() {
+    # check if TPM key exists (no password needed)
+    if "$MMP" tpm-status 2>/dev/null | grep -q "TPM key sealed: true"; then
+        return 0
+    fi
+
+    # prompt for password via rofi
+    "$ROFI" -dmenu -password -p "master password" -lines 0
+}
+
+TYPE_MODE=false
+[[ "${1:-}" == "--type" ]] && TYPE_MODE=true
+[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && usage
+
+# get master password if needed
+master_pw=$(get_password)
+
+# get list of entries
+if [[ -n "$master_pw" ]]; then
+    entries=$(echo "$master_pw" | "$MMP" list --hide-passwords 2>/dev/null | grep -E '^[^ ]' | sed 's/:$//' || true)
+else
+    entries=$("$MMP" list --hide-passwords 2>/dev/null | grep -E '^[^ ]' | sed 's/:$//' || true)
+fi
+
+if [[ -z "$entries" ]]; then
+    notify_error "no entries or decryption failed"
+    exit 1
+fi
+
+# show rofi menu
+selected=$(echo "$entries" | "$ROFI" -dmenu -p "select" -i -no-custom) || exit 0
+
+if [[ -z "$selected" ]]; then
+    exit 0
+fi
+
+if $TYPE_MODE; then
+    # get password and type it
+    if [[ -n "$master_pw" ]]; then
+        password=$(echo "$master_pw" | "$MMP" get "$selected" 2>/dev/null | grep 'password:' | sed 's/.*password: //')
+    else
+        password=$("$MMP" get "$selected" 2>/dev/null | grep 'password:' | sed 's/.*password: //')
+    fi
+
+    if command -v ydotool &>/dev/null; then
+        ydotool type --key-delay 0 "$password"
+    elif command -v xdotool &>/dev/null; then
+        xdotool type --clearmodifiers "$password"
+    else
+        notify_error "xdotool or ydotool required for --type"
+        exit 1
+    fi
+    notify "typed password for $selected"
+else
+    # copy to clipboard
+    if [[ -n "$master_pw" ]]; then
+        echo "$master_pw" | "$MMP" copy "$selected" --clear-after "$CLEAR_AFTER"
+    else
+        "$MMP" copy "$selected" --clear-after "$CLEAR_AFTER"
+    fi
+    notify "copied $selected (clearing in ${CLEAR_AFTER}s)"
+fi

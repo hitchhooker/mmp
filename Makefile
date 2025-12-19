@@ -19,9 +19,10 @@ install:
 	@test -f target/release/mmp || { echo "error: run 'make release' first"; exit 1; }
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -m 755 target/release/mmp $(DESTDIR)$(BINDIR)/mmp
+	$(INSTALL) -m 755 scripts/mmp-rofi $(DESTDIR)$(BINDIR)/mmp-rofi
 
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/mmp
+	rm -f $(DESTDIR)$(BINDIR)/mmp $(DESTDIR)$(BINDIR)/mmp-rofi
 
 clean:
 	$(CARGO) clean
